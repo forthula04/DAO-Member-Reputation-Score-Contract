@@ -1,0 +1,292 @@
+(define-data-var contract-owner principal tx-sender)
+(define-data-var dao-members-count uint u0)
+(define-data-var total-reputation uint u0)
+
+(define-map dao-members 
+    principal
+    {
+        reputation-score: uint,
+        member-level: uint,
+        votes-cast: uint,
+        proposals-made: uint,
+        participation-streak: uint,
+        last-activity-block: uint,
+        member-since: uint,
+        achievements: (list 10 (string-ascii 32))
+    })
+
+(define-map member-activity-log 
+    {member: principal, activity-id: uint}
+    {
+        activity-type: (string-ascii 32),
+        reputation-earned: uint,
+        stacks-block-height: uint,
+        bonus-applied: bool
+    })
+
+(define-data-var next-activity-id uint u1)
+
+(define-map proposal-votes 
+    {proposal-id: uint, voter: principal}
+    {vote: bool, reputation-at-vote: uint})
+
+(define-map proposals
+    uint
+    {
+        proposer: principal,
+        title: (string-ascii 64),
+        votes-for: uint,
+        votes-against: uint,
+        total-weight: uint,
+        is-active: bool,
+        created-at: uint
+    })
+
+(define-data-var next-proposal-id uint u1)
+
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-MEMBER-NOT-FOUND (err u101))
+(define-constant ERR-ALREADY-MEMBER (err u102))
+(define-constant ERR-PROPOSAL-NOT-FOUND (err u103))
+(define-constant ERR-ALREADY-VOTED (err u104))
+(define-constant ERR-PROPOSAL-INACTIVE (err u105))
+(define-constant ERR-INVALID-ACTIVITY (err u106))
+
+(define-constant REPUTATION-VOTE u10)
+(define-constant REPUTATION-PROPOSAL u25)
+(define-constant REPUTATION-STREAK-BONUS u5)
+(define-constant REPUTATION-PARTICIPATION u15)
+
+(define-constant LEVEL-NOVICE u1)
+(define-constant LEVEL-MEMBER u2)
+(define-constant LEVEL-CONTRIBUTOR u3)
+(define-constant LEVEL-LEADER u4)
+(define-constant LEVEL-CHAMPION u5)
+
+(define-read-only (get-contract-owner)
+    (var-get contract-owner))
+
+(define-read-only (get-dao-stats)
+    {
+        total-members: (var-get dao-members-count),
+        total-reputation: (var-get total-reputation),
+        next-proposal-id: (var-get next-proposal-id)
+    })
+
+(define-read-only (get-member-info (member principal))
+    (map-get? dao-members member))
+
+(define-read-only (get-member-level (reputation uint))
+    (if (>= reputation u1000)
+        LEVEL-CHAMPION
+        (if (>= reputation u500)
+            LEVEL-LEADER
+            (if (>= reputation u200)
+                LEVEL-CONTRIBUTOR
+                (if (>= reputation u50)
+                    LEVEL-MEMBER
+                    LEVEL-NOVICE)))))
+
+(define-read-only (get-proposal-info (proposal-id uint))
+    (map-get? proposals proposal-id))
+
+(define-read-only (get-member-vote (proposal-id uint) (member principal))
+    (map-get? proposal-votes {proposal-id: proposal-id, voter: member}))
+
+(define-read-only (calculate-voting-weight (member principal))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((reputation (get reputation-score member-data))
+              (level (get member-level member-data)))
+            (+ u1 (/ reputation u50) level))
+        u1))
+
+(define-read-only (get-activity-log (member principal) (activity-id uint))
+    (map-get? member-activity-log {member: member, activity-id: activity-id}))
+
+(define-read-only (is-member (member principal))
+    (is-some (map-get? dao-members member)))
+
+(define-private (update-member-level (member principal))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((current-reputation (get reputation-score member-data))
+              (new-level (get-member-level current-reputation)))
+            (map-set dao-members member 
+                (merge member-data {member-level: new-level}))
+            (ok new-level))
+        ERR-MEMBER-NOT-FOUND))
+
+(define-private (calculate-streak-bonus (member principal))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((last-activity (get last-activity-block member-data))
+              (current-block stacks-block-height)
+              (streak (get participation-streak member-data)))
+            (if (< (- current-block last-activity) u144)
+                (+ streak u1)
+                u0))
+        u0))
+
+(define-private (add-achievement (member principal) (achievement (string-ascii 32)))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((current-achievements (get achievements member-data)))
+            (if (< (len current-achievements) u10)
+                (begin
+                    (map-set dao-members member 
+                        (merge member-data 
+                            {achievements: (unwrap-panic (as-max-len? (append current-achievements achievement) u10))}))
+                    (ok true))
+                (ok false)))
+        ERR-MEMBER-NOT-FOUND))
+
+(define-public (join-dao)
+    (let ((caller tx-sender))
+        (if (is-some (map-get? dao-members caller))
+            ERR-ALREADY-MEMBER
+            (begin
+                (map-set dao-members caller
+                    {
+                        reputation-score: u0,
+                        member-level: LEVEL-NOVICE,
+                        votes-cast: u0,
+                        proposals-made: u0,
+                        participation-streak: u0,
+                        last-activity-block: stacks-block-height,
+                        member-since: stacks-block-height,
+                        achievements: (list)
+                    })
+                (var-set dao-members-count (+ (var-get dao-members-count) u1))
+                (try! (add-achievement caller "First Steps"))
+                (ok caller)))))
+
+(define-public (record-activity (member principal) (activity-type (string-ascii 32)) (reputation-amount uint))
+    (let ((caller tx-sender))
+        (asserts! (or (is-eq caller (var-get contract-owner)) (is-eq caller member)) ERR-NOT-AUTHORIZED)
+        (asserts! (is-member member) ERR-MEMBER-NOT-FOUND)
+        (match (map-get? dao-members member)
+            member-data
+            (let ((current-reputation (get reputation-score member-data))
+                  (new-streak (calculate-streak-bonus member))
+                  (streak-bonus (if (> new-streak u5) REPUTATION-STREAK-BONUS u0))
+                  (total-reputation-earned (+ reputation-amount streak-bonus))
+                  (new-reputation (+ current-reputation total-reputation-earned))
+                  (activity-id (var-get next-activity-id)))
+                (map-set member-activity-log 
+                    {member: member, activity-id: activity-id}
+                    {
+                        activity-type: activity-type,
+                        reputation-earned: total-reputation-earned,
+                        stacks-block-height: stacks-block-height,
+                        bonus-applied: (> streak-bonus u0)
+                    })
+                (map-set dao-members member 
+                    (merge member-data 
+                        {
+                            reputation-score: new-reputation,
+                            participation-streak: new-streak,
+                            last-activity-block: stacks-block-height
+                        }))
+                (var-set next-activity-id (+ activity-id u1))
+                (var-set total-reputation (+ (var-get total-reputation) total-reputation-earned))
+                (try! (update-member-level member))
+                (and (is-eq new-reputation u100)
+                     (try! (add-achievement member "Century Club")))
+                (and (is-eq new-reputation u500)
+                     (try! (add-achievement member "Power User")))
+                (ok total-reputation-earned))
+            ERR-MEMBER-NOT-FOUND)))
+
+(define-public (create-proposal (title (string-ascii 64)))
+    (let ((caller tx-sender)
+          (proposal-id (var-get next-proposal-id)))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (map-set proposals proposal-id
+            {
+                proposer: caller,
+                title: title,
+                votes-for: u0,
+                votes-against: u0,
+                total-weight: u0,
+                is-active: true,
+                created-at: stacks-block-height
+            })
+        (var-set next-proposal-id (+ proposal-id u1))
+        (try! (record-activity caller "proposal" REPUTATION-PROPOSAL))
+        (match (map-get? dao-members caller)
+            member-data
+            (map-set dao-members caller 
+                (merge member-data 
+                    {proposals-made: (+ (get proposals-made member-data) u1)}))
+            false)
+        (ok proposal-id)))
+
+(define-public (vote-on-proposal (proposal-id uint) (vote bool))
+    (let ((caller tx-sender)
+          (voting-weight (calculate-voting-weight caller)))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (asserts! (is-none (map-get? proposal-votes {proposal-id: proposal-id, voter: caller})) ERR-ALREADY-VOTED)
+        (match (map-get? proposals proposal-id)
+            proposal-data
+            (begin
+                (asserts! (get is-active proposal-data) ERR-PROPOSAL-INACTIVE)
+                (map-set proposal-votes 
+                    {proposal-id: proposal-id, voter: caller}
+                    {
+                        vote: vote,
+                        reputation-at-vote: (default-to u0 (get reputation-score (map-get? dao-members caller)))
+                    })
+                (let ((new-votes-for (if vote (+ (get votes-for proposal-data) u1) (get votes-for proposal-data)))
+                      (new-votes-against (if vote (get votes-against proposal-data) (+ (get votes-against proposal-data) u1)))
+                      (new-total-weight (+ (get total-weight proposal-data) voting-weight)))
+                    (map-set proposals proposal-id 
+                        (merge proposal-data 
+                            {
+                                votes-for: new-votes-for,
+                                votes-against: new-votes-against,
+                                total-weight: new-total-weight
+                            })))
+                (try! (record-activity caller "vote" REPUTATION-VOTE))
+                (match (map-get? dao-members caller)
+                    member-data
+                    (map-set dao-members caller 
+                        (merge member-data 
+                            {votes-cast: (+ (get votes-cast member-data) u1)}))
+                    false)
+                (and (>= (default-to u0 (get votes-cast (map-get? dao-members caller))) u10)
+                     (try! (add-achievement caller "Active Voter")))
+                (ok voting-weight))
+            ERR-PROPOSAL-NOT-FOUND)))
+
+(define-public (close-proposal (proposal-id uint))
+    (let ((caller tx-sender))
+        (match (map-get? proposals proposal-id)
+            proposal-data
+            (begin
+                (asserts! (or (is-eq caller (var-get contract-owner)) 
+                            (is-eq caller (get proposer proposal-data))) ERR-NOT-AUTHORIZED)
+                (map-set proposals proposal-id 
+                    (merge proposal-data {is-active: false}))
+                (ok proposal-id))
+            ERR-PROPOSAL-NOT-FOUND)))
+
+(define-public (participate-in-activity (activity-name (string-ascii 32)))
+    (let ((caller tx-sender))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (try! (record-activity caller activity-name REPUTATION-PARTICIPATION))
+        (ok REPUTATION-PARTICIPATION)))
+
+(define-public (set-contract-owner (new-owner principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (var-set contract-owner new-owner)
+        (ok new-owner)))
+
+(define-public (emergency-reset-member (member principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (is-member member) ERR-MEMBER-NOT-FOUND)
+        (map-delete dao-members member)
+        (var-set dao-members-count (- (var-get dao-members-count) u1))
+        (ok member)))
