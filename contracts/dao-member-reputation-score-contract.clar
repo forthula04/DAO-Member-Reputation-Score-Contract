@@ -44,6 +44,20 @@
 
 (define-data-var next-proposal-id uint u1)
 
+(define-map member-delegations
+    principal
+    {
+        delegate: principal,
+        delegated-at: uint
+    })
+
+(define-map delegate-power
+    principal
+    {
+        delegator-count: uint,
+        total-delegated-weight: uint
+    })
+
 (define-constant ERR-NOT-AUTHORIZED (err u100))
 (define-constant ERR-MEMBER-NOT-FOUND (err u101))
 (define-constant ERR-ALREADY-MEMBER (err u102))
@@ -51,6 +65,9 @@
 (define-constant ERR-ALREADY-VOTED (err u104))
 (define-constant ERR-PROPOSAL-INACTIVE (err u105))
 (define-constant ERR-INVALID-ACTIVITY (err u106))
+(define-constant ERR-CANNOT-DELEGATE-TO-SELF (err u107))
+(define-constant ERR-DELEGATE-NOT-MEMBER (err u108))
+(define-constant ERR-NO-DELEGATION (err u109))
 
 (define-constant REPUTATION-VOTE u10)
 (define-constant REPUTATION-PROPOSAL u25)
@@ -97,9 +114,20 @@
     (match (map-get? dao-members member)
         member-data
         (let ((reputation (get reputation-score member-data))
-              (level (get member-level member-data)))
-            (+ u1 (/ reputation u50) level))
+              (level (get member-level member-data))
+              (base-weight (+ u1 (/ reputation u50) level))
+              (delegated-weight (default-to u0 (get total-delegated-weight (map-get? delegate-power member)))))
+            (+ base-weight delegated-weight))
         u1))
+
+(define-read-only (get-delegation-info (member principal))
+    (map-get? member-delegations member))
+
+(define-read-only (get-delegate-power (delegate principal))
+    (map-get? delegate-power delegate))
+
+(define-read-only (has-delegation (member principal))
+    (is-some (map-get? member-delegations member)))
 
 (define-read-only (get-activity-log (member principal) (activity-id uint))
     (map-get? member-activity-log {member: member, activity-id: activity-id}))
@@ -282,6 +310,56 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (var-set contract-owner new-owner)
         (ok new-owner)))
+
+(define-public (delegate-voting-power (delegate principal))
+    (let ((caller tx-sender))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (asserts! (is-member delegate) ERR-DELEGATE-NOT-MEMBER)
+        (asserts! (not (is-eq caller delegate)) ERR-CANNOT-DELEGATE-TO-SELF)
+        (let ((caller-weight (calculate-base-voting-weight caller))
+              (existing-delegation (map-get? member-delegations caller)))
+            (match existing-delegation
+                current-delegation
+                (let ((old-delegate (get delegate current-delegation)))
+                    (update-delegate-power old-delegate (to-int (- caller-weight)))
+                    (update-delegate-power delegate (to-int caller-weight))
+                    (map-set member-delegations caller {delegate: delegate, delegated-at: stacks-block-height})
+                    (ok delegate))
+                (begin
+                    (update-delegate-power delegate (to-int caller-weight))
+                    (map-set member-delegations caller {delegate: delegate, delegated-at: stacks-block-height})
+                    (ok delegate))))))
+
+(define-public (revoke-delegation)
+    (let ((caller tx-sender))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (match (map-get? member-delegations caller)
+            delegation-data
+            (let ((delegate (get delegate delegation-data))
+                  (caller-weight (calculate-base-voting-weight caller)))
+                (update-delegate-power delegate (to-int (- caller-weight)))
+                (map-delete member-delegations caller)
+                (ok delegate))
+            ERR-NO-DELEGATION)))
+
+(define-private (calculate-base-voting-weight (member principal))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((reputation (get reputation-score member-data))
+              (level (get member-level member-data)))
+            (+ u1 (/ reputation u50) level))
+        u1))
+
+(define-private (update-delegate-power (delegate principal) (weight-change int))
+    (let ((current-power (default-to {delegator-count: u0, total-delegated-weight: u0} (map-get? delegate-power delegate)))
+          (current-count (get delegator-count current-power))
+          (current-weight (get total-delegated-weight current-power))
+          (new-count (if (> weight-change 0) (+ current-count u1) (- current-count u1)))
+          (new-weight (if (> weight-change 0) 
+                         (+ current-weight (to-uint weight-change))
+                         (- current-weight (to-uint (- weight-change))))))
+        (map-set delegate-power delegate 
+            {delegator-count: new-count, total-delegated-weight: new-weight})))
 
 (define-public (emergency-reset-member (member principal))
     (begin
