@@ -1,6 +1,10 @@
 (define-data-var contract-owner principal tx-sender)
 (define-data-var dao-members-count uint u0)
 (define-data-var total-reputation uint u0)
+(define-data-var decay-enabled bool true)
+(define-data-var decay-rate uint u5)
+(define-data-var decay-interval uint u1008)
+(define-data-var last-seasonal-reset uint u0)
 
 (define-map dao-members 
     principal
@@ -68,6 +72,8 @@
 (define-constant ERR-CANNOT-DELEGATE-TO-SELF (err u107))
 (define-constant ERR-DELEGATE-NOT-MEMBER (err u108))
 (define-constant ERR-NO-DELEGATION (err u109))
+(define-constant ERR-INVALID-DECAY-RATE (err u110))
+(define-constant ERR-INVALID-DECAY-INTERVAL (err u111))
 
 (define-constant REPUTATION-VOTE u10)
 (define-constant REPUTATION-PROPOSAL u25)
@@ -134,6 +140,29 @@
 
 (define-read-only (is-member (member principal))
     (is-some (map-get? dao-members member)))
+
+(define-read-only (get-decay-config)
+    {
+        decay-enabled: (var-get decay-enabled),
+        decay-rate: (var-get decay-rate),
+        decay-interval: (var-get decay-interval),
+        last-seasonal-reset: (var-get last-seasonal-reset)
+    })
+
+(define-read-only (calculate-reputation-decay (member principal))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((current-reputation (get reputation-score member-data))
+              (last-activity (get last-activity-block member-data))
+              (blocks-inactive (- stacks-block-height last-activity))
+              (decay-periods (/ blocks-inactive (var-get decay-interval)))
+              (decay-percentage (if (var-get decay-enabled)
+                                   (* decay-periods (var-get decay-rate))
+                                   u0))
+              (capped-decay (if (> decay-percentage u100) u100 decay-percentage))
+              (reputation-loss (/ (* current-reputation capped-decay) u100)))
+            reputation-loss)
+        u0))
 
 (define-private (update-member-level (member principal))
     (match (map-get? dao-members member)
@@ -355,11 +384,29 @@
           (current-count (get delegator-count current-power))
           (current-weight (get total-delegated-weight current-power))
           (new-count (if (> weight-change 0) (+ current-count u1) (- current-count u1)))
-          (new-weight (if (> weight-change 0) 
+          (new-weight (if (> weight-change 0)
                          (+ current-weight (to-uint weight-change))
                          (- current-weight (to-uint (- weight-change))))))
-        (map-set delegate-power delegate 
+        (map-set delegate-power delegate
             {delegator-count: new-count, total-delegated-weight: new-weight})))
+
+(define-private (apply-reputation-decay (member principal))
+    (match (map-get? dao-members member)
+        member-data
+        (let ((current-reputation (get reputation-score member-data))
+              (decay-amount (calculate-reputation-decay member))
+              (new-reputation (if (> current-reputation decay-amount)
+                                 (- current-reputation decay-amount)
+                                 u0)))
+            (if (> decay-amount u0)
+                (begin
+                    (map-set dao-members member
+                        (merge member-data {reputation-score: new-reputation}))
+                    (var-set total-reputation (- (var-get total-reputation) decay-amount))
+                    (try! (update-member-level member))
+                    (ok decay-amount))
+                (ok u0)))
+        ERR-MEMBER-NOT-FOUND))
 
 (define-public (emergency-reset-member (member principal))
     (begin
@@ -368,3 +415,36 @@
         (map-delete dao-members member)
         (var-set dao-members-count (- (var-get dao-members-count) u1))
         (ok member)))
+
+(define-public (process-reputation-decay (member principal))
+    (begin
+        (asserts! (is-member member) ERR-MEMBER-NOT-FOUND)
+        (try! (apply-reputation-decay member))
+        (ok true)))
+
+(define-public (set-decay-enabled (enabled bool))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (var-set decay-enabled enabled)
+        (ok enabled)))
+
+(define-public (set-decay-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (<= new-rate u100) ERR-INVALID-DECAY-RATE)
+        (var-set decay-rate new-rate)
+        (ok new-rate)))
+
+(define-public (set-decay-interval (new-interval uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-interval u0) ERR-INVALID-DECAY-INTERVAL)
+        (var-set decay-interval new-interval)
+        (ok new-interval)))
+
+(define-public (trigger-seasonal-reset)
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (var-set last-seasonal-reset stacks-block-height)
+        (var-set total-reputation u0)
+        (ok stacks-block-height)))
