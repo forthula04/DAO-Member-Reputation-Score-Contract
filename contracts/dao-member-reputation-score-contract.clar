@@ -5,6 +5,7 @@
 (define-data-var decay-rate uint u5)
 (define-data-var decay-interval uint u1008)
 (define-data-var last-seasonal-reset uint u0)
+(define-data-var join-fee uint u0)
 
 (define-map dao-members 
     principal
@@ -74,6 +75,7 @@
 (define-constant ERR-NO-DELEGATION (err u109))
 (define-constant ERR-INVALID-DECAY-RATE (err u110))
 (define-constant ERR-INVALID-DECAY-INTERVAL (err u111))
+(define-constant ERR-INVALID-JOIN-FEE (err u112))
 
 (define-constant REPUTATION-VOTE u10)
 (define-constant REPUTATION-PROPOSAL u25)
@@ -95,6 +97,9 @@
         total-reputation: (var-get total-reputation),
         next-proposal-id: (var-get next-proposal-id)
     })
+
+(define-read-only (get-join-fee)
+    (var-get join-fee))
 
 (define-read-only (get-member-info (member principal))
     (map-get? dao-members member))
@@ -203,6 +208,29 @@
         (if (is-some (map-get? dao-members caller))
             ERR-ALREADY-MEMBER
             (begin
+                (map-set dao-members caller
+                    {
+                        reputation-score: u0,
+                        member-level: LEVEL-NOVICE,
+                        votes-cast: u0,
+                        proposals-made: u0,
+                        participation-streak: u0,
+                        last-activity-block: stacks-block-height,
+                        member-since: stacks-block-height,
+                        achievements: (list)
+                    })
+                (var-set dao-members-count (+ (var-get dao-members-count) u1))
+                (try! (add-achievement caller "First Steps"))
+                (ok caller)))))
+
+(define-public (join-dao-paid)
+    (let ((caller tx-sender)
+          (fee (var-get join-fee)))
+        (asserts! (> fee u0) ERR-INVALID-JOIN-FEE)
+        (if (is-some (map-get? dao-members caller))
+            ERR-ALREADY-MEMBER
+            (begin
+                (try! (stx-transfer? fee caller (var-get contract-owner)))
                 (map-set dao-members caller
                     {
                         reputation-score: u0,
@@ -441,6 +469,12 @@
         (asserts! (> new-interval u0) ERR-INVALID-DECAY-INTERVAL)
         (var-set decay-interval new-interval)
         (ok new-interval)))
+
+(define-public (set-join-fee (new-fee uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (var-set join-fee new-fee)
+        (ok new-fee)))
 
 (define-public (trigger-seasonal-reset)
     (begin
