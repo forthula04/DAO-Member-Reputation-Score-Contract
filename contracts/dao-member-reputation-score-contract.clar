@@ -63,6 +63,17 @@
         total-delegated-weight: uint
     })
 
+(define-data-var next-bounty-id uint u1)
+
+(define-map bounties
+    uint
+    {
+        creator: principal,
+        title: (string-ascii 64),
+        amount: uint,
+        claimer: (optional principal)
+    })
+
 (define-constant ERR-NOT-AUTHORIZED (err u100))
 (define-constant ERR-MEMBER-NOT-FOUND (err u101))
 (define-constant ERR-ALREADY-MEMBER (err u102))
@@ -76,6 +87,11 @@
 (define-constant ERR-INVALID-DECAY-RATE (err u110))
 (define-constant ERR-INVALID-DECAY-INTERVAL (err u111))
 (define-constant ERR-INVALID-JOIN-FEE (err u112))
+(define-constant ERR-INSUFFICIENT-REPUTATION (err u200))
+(define-constant ERR-BOUNTY-NOT-FOUND (err u201))
+(define-constant ERR-BOUNTY-ALREADY-CLAIMED (err u202))
+(define-constant ERR-NOT-BOUNTY-CREATOR (err u203))
+(define-constant ERR-BOUNTY-NOT-CLAIMED (err u204))
 
 (define-constant REPUTATION-VOTE u10)
 (define-constant REPUTATION-PROPOSAL u25)
@@ -475,6 +491,95 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (var-set join-fee new-fee)
         (ok new-fee)))
+
+(define-public (create-bounty (title (string-ascii 64)) (amount uint))
+    (let ((caller tx-sender)
+          (bounty-id (var-get next-bounty-id)))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (asserts! (> amount u0) ERR-INVALID-ACTIVITY)
+        (match (map-get? dao-members caller)
+            member-data
+            (let ((current-reputation (get reputation-score member-data)))
+                (asserts! (>= current-reputation amount) ERR-INSUFFICIENT-REPUTATION)
+                (map-set dao-members caller
+                    (merge member-data {reputation-score: (- current-reputation amount)}))
+                (var-set total-reputation (- (var-get total-reputation) amount))
+                (map-set bounties bounty-id
+                    {
+                        creator: caller,
+                        title: title,
+                        amount: amount,
+                        claimer: none
+                    })
+                (var-set next-bounty-id (+ bounty-id u1))
+                (ok bounty-id))
+            ERR-MEMBER-NOT-FOUND)))
+
+(define-public (claim-bounty (bounty-id uint))
+    (let ((caller tx-sender))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (match (map-get? bounties bounty-id)
+            bounty-data
+            (begin
+                (asserts! (is-none (get claimer bounty-data)) ERR-BOUNTY-ALREADY-CLAIMED)
+                (asserts! (not (is-eq caller (get creator bounty-data))) ERR-INVALID-ACTIVITY)
+                (map-set bounties bounty-id
+                    (merge bounty-data {claimer: (some caller)}))
+                (ok true))
+            ERR-BOUNTY-NOT-FOUND)))
+
+(define-public (approve-bounty (bounty-id uint))
+    (let ((caller tx-sender))
+        (match (map-get? bounties bounty-id)
+            bounty-data
+            (let ((creator (get creator bounty-data))
+                  (amount (get amount bounty-data))
+                  (claimer-opt (get claimer bounty-data)))
+                (asserts! (is-eq caller creator) ERR-NOT-BOUNTY-CREATOR)
+                (asserts! (is-some claimer-opt) ERR-BOUNTY-NOT-CLAIMED)
+                (let ((claimer (unwrap-panic claimer-opt)))
+                    (match (map-get? dao-members claimer)
+                        member-data
+                        (let ((current-reputation (get reputation-score member-data))
+                              (new-reputation (+ current-reputation amount))
+                              (activity-id (var-get next-activity-id)))
+                            (map-set dao-members claimer
+                                (merge member-data {reputation-score: new-reputation}))
+                            (var-set total-reputation (+ (var-get total-reputation) amount))
+                            (try! (update-member-level claimer))
+                            (map-set member-activity-log 
+                                {member: claimer, activity-id: activity-id}
+                                {
+                                    activity-type: "bounty-complete",
+                                    reputation-earned: amount,
+                                    stacks-block-height: stacks-block-height,
+                                    bonus-applied: false
+                                })
+                            (var-set next-activity-id (+ activity-id u1))
+                            (map-delete bounties bounty-id)
+                            (ok amount))
+                        ERR-MEMBER-NOT-FOUND)))
+            ERR-BOUNTY-NOT-FOUND)))
+
+(define-public (cancel-bounty (bounty-id uint))
+    (let ((caller tx-sender))
+        (match (map-get? bounties bounty-id)
+            bounty-data
+            (let ((creator (get creator bounty-data))
+                  (amount (get amount bounty-data)))
+                (asserts! (is-eq caller creator) ERR-NOT-BOUNTY-CREATOR)
+                (match (map-get? dao-members creator)
+                    member-data
+                    (let ((current-reputation (get reputation-score member-data))
+                          (new-reputation (+ current-reputation amount)))
+                        (map-set dao-members creator
+                            (merge member-data {reputation-score: new-reputation}))
+                        (var-set total-reputation (+ (var-get total-reputation) amount))
+                        (try! (update-member-level creator))
+                        (map-delete bounties bounty-id)
+                        (ok amount))
+                    ERR-MEMBER-NOT-FOUND))
+            ERR-BOUNTY-NOT-FOUND)))
 
 (define-public (trigger-seasonal-reset)
     (begin
