@@ -74,6 +74,8 @@
         claimer: (optional principal)
     })
 
+(define-map last-endorsement principal uint)
+
 (define-constant ERR-NOT-AUTHORIZED (err u100))
 (define-constant ERR-MEMBER-NOT-FOUND (err u101))
 (define-constant ERR-ALREADY-MEMBER (err u102))
@@ -92,11 +94,16 @@
 (define-constant ERR-BOUNTY-ALREADY-CLAIMED (err u202))
 (define-constant ERR-NOT-BOUNTY-CREATOR (err u203))
 (define-constant ERR-BOUNTY-NOT-CLAIMED (err u204))
+(define-constant ERR-ENDORSEMENT-COOLDOWN (err u300))
+(define-constant ERR-CANNOT-ENDORSE-SELF (err u301))
+(define-constant ERR-MIN-LEVEL-REQUIRED (err u302))
 
 (define-constant REPUTATION-VOTE u10)
 (define-constant REPUTATION-PROPOSAL u25)
 (define-constant REPUTATION-STREAK-BONUS u5)
 (define-constant REPUTATION-PARTICIPATION u15)
+(define-constant REPUTATION-ENDORSEMENT u5)
+(define-constant ENDORSEMENT-COOLDOWN u144)
 
 (define-constant LEVEL-NOVICE u1)
 (define-constant LEVEL-MEMBER u2)
@@ -580,6 +587,40 @@
                         (ok amount))
                     ERR-MEMBER-NOT-FOUND))
             ERR-BOUNTY-NOT-FOUND)))
+
+(define-public (endorse-member (member principal))
+    (let ((caller tx-sender))
+        (asserts! (is-member caller) ERR-MEMBER-NOT-FOUND)
+        (asserts! (is-member member) ERR-MEMBER-NOT-FOUND)
+        (asserts! (not (is-eq caller member)) ERR-CANNOT-ENDORSE-SELF)
+        (match (map-get? dao-members caller)
+            caller-data
+            (begin
+                (asserts! (>= (get member-level caller-data) LEVEL-MEMBER) ERR-MIN-LEVEL-REQUIRED)
+                (let ((last-endorsed (default-to u0 (map-get? last-endorsement caller))))
+                    (asserts! (> (- stacks-block-height last-endorsed) ENDORSEMENT-COOLDOWN) ERR-ENDORSEMENT-COOLDOWN)
+                    (map-set last-endorsement caller stacks-block-height)
+                    (match (map-get? dao-members member)
+                        member-data
+                        (let ((current-reputation (get reputation-score member-data))
+                              (new-reputation (+ current-reputation REPUTATION-ENDORSEMENT))
+                              (activity-id (var-get next-activity-id)))
+                            (map-set member-activity-log 
+                                {member: member, activity-id: activity-id}
+                                {
+                                    activity-type: "endorsement",
+                                    reputation-earned: REPUTATION-ENDORSEMENT,
+                                    stacks-block-height: stacks-block-height,
+                                    bonus-applied: false
+                                })
+                            (var-set next-activity-id (+ activity-id u1))
+                            (map-set dao-members member 
+                                (merge member-data {reputation-score: new-reputation}))
+                            (var-set total-reputation (+ (var-get total-reputation) REPUTATION-ENDORSEMENT))
+                            (try! (update-member-level member))
+                            (ok true))
+                        ERR-MEMBER-NOT-FOUND)))
+            ERR-MEMBER-NOT-FOUND)))
 
 (define-public (trigger-seasonal-reset)
     (begin
